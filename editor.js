@@ -4,13 +4,14 @@ const STORAGE_KEY_AUTOLOAD = 'rs_autoload_enabled';
 const STORAGE_KEY_CELL_BG = 'rs_cell_bg_color';
 const STORAGE_KEY_GRID_BG = 'rs_grid_bg_color';
 const STORAGE_KEY_THEME_MODE = 'rs_theme_mode';
+const STORAGE_KEY_THEME_TABS = 'rs_theme_tabs_enabled';
 
 // Defaults
 const DEFAULT_CELL_BG = '#17171c';
 const DEFAULT_GRID_BG = '#2a2a35';
 const DEFAULT_ROWS = 1200;
 const DEFAULT_AUTOLOAD = true;
-const DEFAULT_THEME_MODE = 'dark'; // 'dark' | 'light' | 'auto'
+const DEFAULT_THEME_MODE = 'auto'; // 'dark' | 'light' | 'auto'
 
 let cellBgColor = localStorage.getItem(STORAGE_KEY_CELL_BG) || DEFAULT_CELL_BG;
 let gridBgColor = localStorage.getItem(STORAGE_KEY_GRID_BG) || DEFAULT_GRID_BG;
@@ -21,8 +22,16 @@ let isPickerActive = false; // State for tile picker (eyedropper) mode
 
 const NATIVE_TILE_SIZE = 64;  
 const DISPLAY_TILE_SIZE = 32; 
-const TOTAL_TILES = 2840;      
+const TOTAL_TILES = 2917;      
 const GRID_COLS = 5;          
+
+// Theme tiles live in the same Tileset.png, after the orange filler rows.
+// Theme tile #1 is sheet row 94, col 0 (0-based index 3008); #296 is the last real one.
+const THEME_START_INDEX = 3008;
+const THEME_TILE_COUNT = 296;
+let activeThemeTileId = 1;
+let activePaletteTab = 'level'; // 'level' | 'theme'
+const themeTileRegistry = new Map();
 let GRID_ROWS = DEFAULT_ROWS;
 const undoStack = [];
 const redoStack = [];
@@ -34,6 +43,9 @@ let isMouseDown = false;
 let mouseButton = 0;
 const tileRegistry = new Map();
 let levelData = Array.from({ length: GRID_ROWS }, () => Array(GRID_COLS).fill(-1));
+let themeData = Array.from({ length: GRID_ROWS }, () => Array(GRID_COLS).fill(-1));
+let lastLevelTileId = 1;
+let suppressSave = false;
 
 // --- Tile Class ---
 class Tile {
@@ -100,6 +112,59 @@ document.addEventListener('DOMContentLoaded', () => {
   const searchInput = document.getElementById('tile-search-input');
   const searchBtn = document.getElementById('tile-search-btn');
   const pickerBtn = document.getElementById('mobile-picker-btn');
+
+  // Palette tab elements
+  const paletteTabs = document.getElementById('palette-tabs');
+  const tabLevelBtn = document.getElementById('tab-level-tiles');
+  const tabThemeBtn = document.getElementById('tab-theme-tiles');
+
+  function setPaletteTab(tab) {
+    activePaletteTab = tab;
+    const levelPalette = document.getElementById('palette-container');
+    const themePalette = document.getElementById('theme-palette-container');
+    if (levelPalette) levelPalette.style.display = tab === 'level' ? '' : 'none';
+    if (themePalette) themePalette.style.display = tab === 'theme' ? '' : 'none';
+    if (tabLevelBtn) tabLevelBtn.classList.toggle('active', tab === 'level');
+    if (tabThemeBtn) tabThemeBtn.classList.toggle('active', tab === 'theme');
+
+    // Refresh the "Selected Tile" box for the tab we just switched to
+    if (tab === 'theme') {
+      const el = document.querySelectorAll('.theme-palette-tile')[activeThemeTileId - 1];
+      if (el) selectThemeTile(activeThemeTileId, el);
+    } else if (activeTileId > 0) {
+      const el = document.querySelectorAll('.palette-tile')[activeTileId - 1];
+      if (el) selectTile(activeTileId, el);
+    }
+
+    if (searchInput) {
+      if (tab === 'theme') {
+        searchInput.placeholder = `Search Theme ID (1-${THEME_TILE_COUNT})...`;
+        searchInput.max = THEME_TILE_COUNT;
+      } else {
+        searchInput.placeholder = 'Search Tile ID (1-2840)...';
+        searchInput.max = 2840;
+      }
+    }
+  }
+
+  function setThemeTabsEnabled(enabled) {
+    if (paletteTabs) paletteTabs.style.display = enabled ? 'flex' : 'none';
+    const themeGridEl = document.getElementById('theme-grid');
+    const themeLabelsEl = document.getElementById('theme-row-labels');
+    if (themeGridEl) themeGridEl.classList.toggle('hidden', !enabled);
+    if (themeLabelsEl) themeLabelsEl.classList.toggle('hidden', !enabled);
+    if (!enabled) setPaletteTab('level');
+    if (themeToggle) themeToggle.checked = enabled;
+    localStorage.setItem(STORAGE_KEY_THEME_TABS, enabled);
+  }
+
+  window.setPaletteTab = setPaletteTab;
+  window.setThemeTabsEnabled = setThemeTabsEnabled;
+
+  if (tabLevelBtn) tabLevelBtn.addEventListener('click', () => setPaletteTab('level'));
+  if (tabThemeBtn) tabThemeBtn.addEventListener('click', () => setPaletteTab('theme'));
+  if (themeToggle) themeToggle.addEventListener('change', () => setThemeTabsEnabled(themeToggle.checked));
+  setThemeTabsEnabled(localStorage.getItem(STORAGE_KEY_THEME_TABS) === 'true');
 
   // Reset Modal elements
   const resetDefaultOpenBtn = document.getElementById('reset-default-open-btn');
@@ -240,7 +305,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       if (resetTheme && themeToggle) {
-        themeToggle.checked = false;
+        setThemeTabsEnabled(false);
       }
 
       if (resetAutoLoad) {
@@ -304,16 +369,20 @@ document.addEventListener('DOMContentLoaded', () => {
   if (importBtn && fileInput) {
     importBtn.addEventListener('click', () => fileInput.click());
 
+    fileInput.multiple = true; // pick Level1.txt and Theme1.txt together
     fileInput.addEventListener('change', (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
+      const files = Array.from(e.target.files || []);
+      if (files.length === 0) return;
 
-      const reader = new FileReader();
-      reader.onload = (evt) => {
-        importLevelText(evt.target.result);
-        fileInput.value = '';
-      };
-      reader.readAsText(file);
+      let pending = files.length;
+      files.forEach((file) => {
+        const reader = new FileReader();
+        reader.onload = (evt) => {
+          importLevelText(evt.target.result);
+          if (--pending === 0) fileInput.value = '';
+        };
+        reader.readAsText(file);
+      });
     });
   }
 
@@ -321,6 +390,22 @@ document.addEventListener('DOMContentLoaded', () => {
   function searchAndSelectTile() {
     if (!searchInput) return;
     const tileId = parseInt(searchInput.value, 10);
+
+    if (activePaletteTab === 'theme') {
+      if (isNaN(tileId) || tileId < 1 || tileId > THEME_TILE_COUNT) {
+        alert(`Please enter a valid Theme ID between 1 and ${THEME_TILE_COUNT}.`);
+        return;
+      }
+      const themeEls = document.querySelectorAll('.theme-palette-tile');
+      const themeEl = themeEls[tileId - 1];
+      if (themeEl) {
+        selectThemeTile(tileId, themeEl);
+        themeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        themeEl.classList.add('search-highlight');
+        setTimeout(() => themeEl.classList.remove('search-highlight'), 1500);
+      }
+      return;
+    }
 
     if (isNaN(tileId) || tileId < 1 || tileId > TOTAL_TILES) {
       alert(`Please enter a valid Tile ID between 1 and ${TOTAL_TILES}.`);
@@ -367,19 +452,18 @@ spriteImg.onload = () => {
     tileRegistry.set(i, new Tile(i - 1, sheetColumns, sheetWidth, NATIVE_TILE_SIZE, DISPLAY_TILE_SIZE));
   }
 
+  for (let n = 1; n <= THEME_TILE_COUNT; n++) {
+    themeTileRegistry.set(n, new Tile(THEME_START_INDEX + n - 1, sheetColumns, sheetWidth, NATIVE_TILE_SIZE, DISPLAY_TILE_SIZE));
+  }
+
   const hasRestoredData = loadLevelFromStorage();
 
   initPalette();
+  initThemePalette();
   initTrackGrid();
 
   if (hasRestoredData) {
-    for (let r = 0; r < GRID_ROWS; r++) {
-      for (let c = 0; c < GRID_COLS; c++) {
-        if (levelData[r][c] > 0) {
-          applyTileToCellRaw(r, c, levelData[r][c]);
-        }
-      }
-    }
+    restoreGridTiles();
   }
 
   const firstPaletteTile = document.querySelector('.palette-tile');
@@ -417,8 +501,49 @@ function initPalette() {
   }
 }
 
+function initThemePalette() {
+  const container = document.getElementById('theme-palette-container');
+  if (!container) return;
+  container.innerHTML = '';
+
+  for (let n = 1; n <= THEME_TILE_COUNT; n++) {
+    const el = document.createElement('div');
+    const tileObj = themeTileRegistry.get(n);
+
+    el.className = `theme-palette-tile ${n === activeThemeTileId ? 'selected' : ''}`;
+    if (tileObj) tileObj.applyStyle(el);
+    el.title = `Theme #${n}`;
+
+    el.addEventListener('click', () => selectThemeTile(n, el));
+    container.appendChild(el);
+  }
+}
+
+function selectThemeTile(themeId, tileElement) {
+  activeThemeTileId = themeId;
+
+  // Picking a theme tile turns the eraser / picker off
+  if (activeTileId === -1) activeTileId = lastLevelTileId;
+  const removeBtn = document.getElementById('mobile-remove-btn');
+  if (removeBtn) removeBtn.classList.remove('active');
+  const pickerBtn = document.getElementById('mobile-picker-btn');
+  if (pickerBtn) pickerBtn.classList.remove('active');
+  isPickerActive = false;
+
+  document.querySelectorAll('.theme-palette-tile').forEach(el => el.classList.remove('selected'));
+  if (tileElement) tileElement.classList.add('selected');
+
+  const tileObj = themeTileRegistry.get(themeId);
+  const previewEl = document.getElementById('active-tile-preview');
+  if (previewEl && tileObj) tileObj.applyStyle(previewEl);
+
+  const idTextEl = document.getElementById('active-tile-id-text');
+  if (idTextEl) idTextEl.innerText = `Theme ID: ${themeId}`;
+}
+
 function selectTile(tileId, tileElement) {
   activeTileId = tileId;
+  if (tileId > 0) lastLevelTileId = tileId;
 
   const removeBtn = document.getElementById('mobile-remove-btn');
   if (removeBtn) removeBtn.classList.remove('active');
@@ -445,24 +570,31 @@ function selectTile(tileId, tileElement) {
 }
 
 function initTrackGrid() {
-  const trackGrid = document.getElementById('track-grid');
-  const rowLabelsContainer = document.getElementById('grid-row-labels');
-  
-  if (!trackGrid) return;
-  trackGrid.innerHTML = '';
-  if (rowLabelsContainer) rowLabelsContainer.innerHTML = '';
+  initGrid('level');
+  initGrid('theme');
+}
+
+function initGrid(grid) {
+  const isTheme = grid === 'theme';
+  const gridEl = document.getElementById(isTheme ? 'theme-grid' : 'track-grid');
+  const labelsEl = document.getElementById(isTheme ? 'theme-row-labels' : 'grid-row-labels');
+
+  if (!gridEl) return;
+  gridEl.innerHTML = '';
+  if (labelsEl) labelsEl.innerHTML = '';
 
   for (let r = GRID_ROWS - 1; r >= 0; r--) {
-    if (rowLabelsContainer) {
+    if (labelsEl) {
       const rowLabel = document.createElement('div');
       rowLabel.className = 'grid-row-label';
       rowLabel.innerText = r + 1;
-      rowLabelsContainer.appendChild(rowLabel);
+      labelsEl.appendChild(rowLabel);
     }
 
     for (let c = 0; c < GRID_COLS; c++) {
       const cell = document.createElement('div');
       cell.className = 'grid-cell';
+      cell.dataset.grid = grid;
       cell.dataset.row = r;
       cell.dataset.col = c;
 
@@ -470,63 +602,81 @@ function initTrackGrid() {
         e.preventDefault();
         isMouseDown = true;
         mouseButton = e.button;
-        applyTileToCell(r, c);
+        applyTileToCell(r, c, grid);
       });
 
       cell.addEventListener('mouseenter', () => {
         if (isMouseDown) {
-          applyTileToCell(r, c);
+          applyTileToCell(r, c, grid);
         }
       });
 
-      trackGrid.appendChild(cell);
+      gridEl.appendChild(cell);
     }
   }
 
-  let isTouching = false;
+  // Touch listeners only need to be attached once per grid element
+  if (!gridEl.dataset.touchBound) {
+    gridEl.dataset.touchBound = '1';
+    let isTouching = false;
 
-  trackGrid.addEventListener('touchstart', (e) => {
-    isTouching = true;
-    handleTouchPaint(e);
-  }, { passive: false });
-
-  trackGrid.addEventListener('touchmove', (e) => {
-    if (isTouching) {
-      e.preventDefault();
+    gridEl.addEventListener('touchstart', (e) => {
+      isTouching = true;
       handleTouchPaint(e);
-    }
-  }, { passive: false });
+    }, { passive: false });
 
-  window.addEventListener('touchend', () => {
-    isTouching = false;
-  });
+    gridEl.addEventListener('touchmove', (e) => {
+      if (isTouching) {
+        e.preventDefault();
+        handleTouchPaint(e);
+      }
+    }, { passive: false });
+
+    window.addEventListener('touchend', () => {
+      isTouching = false;
+    });
+  }
 }
 
 function handleTouchPaint(e) {
   const touch = e.touches[0];
   const target = document.elementFromPoint(touch.clientX, touch.clientY);
-  
+
   if (target && target.classList.contains('grid-cell')) {
     const r = parseInt(target.dataset.row, 10);
     const c = parseInt(target.dataset.col, 10);
+    const grid = target.dataset.grid || 'level';
     if (!isNaN(r) && !isNaN(c)) {
-      applyTileToCell(r, c);
+      applyTileToCell(r, c, grid);
     }
   }
 }
 
-function applyTileToCell(r, c) {
-  const sampledTileId = levelData[r][c];
+function getGridData(grid) {
+  return grid === 'theme' ? themeData : levelData;
+}
+
+function newGridData() {
+  return Array.from({ length: GRID_ROWS }, () => Array(GRID_COLS).fill(-1));
+}
+
+function applyTileToCell(r, c, grid = 'level') {
+  const data = getGridData(grid);
+  const sampledTileId = data[r][c];
 
   if (isPickerActive) {
     if (sampledTileId > 0) {
-      const paletteTiles = document.querySelectorAll('.palette-tile');
-      const targetElement = paletteTiles[sampledTileId - 1];
-      selectTile(sampledTileId, targetElement);
+      if (grid === 'theme') {
+        if (window.setPaletteTab) window.setPaletteTab('theme');
+        selectThemeTile(sampledTileId, document.querySelectorAll('.theme-palette-tile')[sampledTileId - 1]);
+      } else {
+        if (window.setPaletteTab) window.setPaletteTab('level');
+        selectTile(sampledTileId, document.querySelectorAll('.palette-tile')[sampledTileId - 1]);
+      }
     } else {
       activeTileId = -1;
-      document.querySelectorAll('.palette-tile').forEach(el => el.classList.remove('selected'));
-      
+      document.querySelectorAll('.palette-tile, .theme-palette-tile').forEach(el => el.classList.remove('selected'));
+
       const idTextEl = document.getElementById('active-tile-id-text');
       if (idTextEl) idTextEl.innerText = 'ID: Eraser';
 
@@ -540,40 +690,63 @@ function applyTileToCell(r, c) {
     return;
   }
 
-  const targetTileId = (mouseButton === 0) ? activeTileId : -1;
-  const previousTileId = levelData[r][c];
+  // activeTileId === -1 is the shared eraser state
+  const brushId = (grid === 'theme' && activeTileId !== -1) ? activeThemeTileId : activeTileId;
+  const targetTileId = (mouseButton === 0) ? brushId : -1;
+  const previousTileId = data[r][c];
 
   if (previousTileId !== targetTileId) {
-    recordTileChange(r, c, previousTileId, targetTileId);
-    applyTileToCellRaw(r, c, targetTileId);
+    recordTileChange(r, c, previousTileId, targetTileId, grid);
+    applyTileToCellRaw(r, c, targetTileId, grid);
   }
 }
 
-function applyTileToCellRaw(r, c, tileId) {
-  levelData[r][c] = tileId;
-  const cell = document.querySelector(`.grid-cell[data-row="${r}"][data-col="${c}"]`);
+function applyTileToCellRaw(r, c, tileId, grid = 'level') {
+  const data = getGridData(grid);
+  data[r][c] = tileId;
+  const cell = document.querySelector(`.grid-cell[data-grid="${grid}"][data-row="${r}"][data-col="${c}"]`);
   if (cell) {
     if (tileId <= 0) {
       cell.style.backgroundImage = 'none';
     } else {
-      const tileObj = tileRegistry.get(tileId);
+      const registry = grid === 'theme' ? themeTileRegistry : tileRegistry;
+      const tileObj = registry.get(tileId);
       if (tileObj) tileObj.applyStyle(cell);
     }
+  }
+  if (!suppressSave) saveLevelToStorage();
+}
+
+function restoreGridTiles() {
+  suppressSave = true;
+  try {
+    ['level', 'theme'].forEach((grid) => {
+      const data = getGridData(grid);
+      for (let r = 0; r < GRID_ROWS; r++) {
+        for (let c = 0; c < GRID_COLS; c++) {
+          if (data[r] && data[r][c] > 0) {
+            applyTileToCellRaw(r, c, data[r][c], grid);
+          }
+        }
+      }
+    });
+  } finally {
+    suppressSave = false;
   }
   saveLevelToStorage();
 }
 
 // --- History & Strokes ---
-function recordTileChange(r, c, oldTileId, newTileId) {
+function recordTileChange(r, c, oldTileId, newTileId, grid = 'level') {
   if (oldTileId === newTileId) return;
-  
+
   if (!currentStroke) {
     currentStroke = [];
   }
-  
-  const exists = currentStroke.some(change => change.r === r && change.c === c);
+
+  const exists = currentStroke.some(change => change.r === r && change.c === c && change.grid === grid);
   if (!exists) {
-    currentStroke.push({ r, c, oldTileId, newTileId });
+    currentStroke.push({ r, c, oldTileId, newTileId, grid });
   }
 }
 
@@ -594,7 +767,7 @@ function undo() {
 
   lastStroke.forEach(change => {
     redoStroke.push(change);
-    applyTileToCellRaw(change.r, change.c, change.oldTileId);
+    applyTileToCellRaw(change.r, change.c, change.oldTileId, change.grid || 'level');
   });
 
   redoStack.push(redoStroke);
@@ -608,7 +781,7 @@ function redo() {
 
   nextStroke.forEach(change => {
     undoStroke.push(change);
-    applyTileToCellRaw(change.r, change.c, change.newTileId);
+    applyTileToCellRaw(change.r, change.c, change.newTileId, change.grid || 'level');
   });
 
   undoStack.push(undoStroke);
@@ -644,65 +817,166 @@ if (viewport) {
 }
 
 // --- Import / Export / Storage ---
+function buildTiledText(data, layerType) {
+  const width = GRID_COLS;
+  const height = GRID_ROWS;
+  const tileWidth = 40;
+  const tileHeight = 40;
+  const orientation = "orthogonal";
+  const tilesetPath = "../../../../../Tiled/tileMap01.png";
+
+  let output = `[header]\n`;
+  output += `width=${width}\n`;
+  output += `height=${height}\n`;
+  output += `tilewidth=${tileWidth}\n`;
+  output += `tileheight=${tileHeight}\n`;
+  output += `orientation=${orientation}\n\n`;
+
+  output += `[tilesets]\n`;
+  output += `tileset=${tilesetPath},${tileWidth},${tileHeight},0,0\n\n`;
+
+  output += `[layer]\n`;
+  output += `type=${layerType}\n`;
+  output += `data=\n`;
+
+  for (let r = height - 1; r >= 0; r--) {
+    let row = [];
+    for (let c = 0; c < width; c++) {
+      let cellValue = data[r] ? data[r][c] : -1;
+      let tileId = (cellValue !== undefined && cellValue !== -1) ? cellValue : 0;
+      row.push(tileId);
+    }
+    output += row.join(",") + ",\n";
+  }
+  return output;
+}
+
+function downloadBlob(filename, blob) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function downloadTextFile(filename, text) {
+  downloadBlob(filename, new Blob([text], { type: "text/plain;charset=utf-8" }));
+}
+
+// --- Export dialog: pick files, rename them, download as one zip ---
+function cleanFileName(raw, fallback) {
+  const clean = (raw || '').replace(/[\\/:*?"<>|]/g, '').trim();
+  return clean || fallback;
+}
+
+function txtFileName(raw, fallback) {
+  let name = cleanFileName(raw, fallback);
+  if (!/\.[A-Za-z0-9]+$/.test(name)) name += '.txt';
+  return name;
+}
+
+function zipFileName(raw) {
+  return cleanFileName(raw, 'Level1').replace(/\.zip$/i, '') + '.zip';
+}
+
+function openExportDialog() {
+  const themeToggle = document.getElementById('theme-grid-toggle');
+  const themeCheck = document.getElementById('export-theme-check');
+  if (themeCheck) themeCheck.checked = !!(themeToggle && themeToggle.checked);
+
+  const settingsModal = document.getElementById('settings-modal');
+  if (settingsModal) settingsModal.style.display = 'none';
+
+  const modal = document.getElementById('export-modal');
+  if (modal) modal.style.display = 'flex';
+}
+
+// kept so the existing onclick="exportLevelText()" in index.html still works
 function exportLevelText() {
+  openExportDialog();
+}
+
+function runExport() {
   try {
-    const levelName = "Level1.txt";
-    const width = GRID_COLS;       
-    const height = GRID_ROWS;     
-    const tileWidth = 40;
-    const tileHeight = 40;
-    const orientation = "orthogonal";
-    const tilesetPath = "../../../../../Tiled/tileMap01.png";
-    const layerType = "Level 1";
+    let unmapped = [];
+    const defs = [
+      { check: 'export-level-check', input: 'export-level-name', fallback: 'Level1.txt',
+        build: () => buildTiledText(levelData, "Level 1") },
+      { check: 'export-geo-check', input: 'export-geo-name', fallback: 'geoBuffer1.txt',
+        build: () => {
+          const geo = buildGeoBufferData(levelData, GRID_ROWS, GRID_COLS);
+          unmapped = geo.unmapped;
+          return geo.text;
+        } },
+      { check: 'export-theme-check', input: 'export-theme-name', fallback: 'Theme1.txt',
+        build: () => buildTiledText(themeData, "Theme 1") }
+    ];
 
-    let output = `[header]\n`;
-    output += `width=${width}\n`;
-    output += `height=${height}\n`;
-    output += `tilewidth=${tileWidth}\n`;
-    output += `tileheight=${tileHeight}\n`;
-    output += `orientation=${orientation}\n\n`;
+    const files = [];
+    for (const d of defs) {
+      const checkEl = document.getElementById(d.check);
+      if (!checkEl || !checkEl.checked) continue;
 
-    output += `[tilesets]\n`;
-    output += `tileset=${tilesetPath},${tileWidth},${tileHeight},0,0\n\n`;
-
-    output += `[layer]\n`;
-    output += `type=${layerType}\n`;
-    output += `data=\n`;
-
-    for (let r = height - 1; r >= 0; r--) {
-      let row = [];
-      for (let c = 0; c < width; c++) {
-        let cellValue = levelData[r] ? levelData[r][c] : -1;
-        let tileId = (cellValue !== undefined && cellValue !== -1) ? cellValue : 0;
-        row.push(tileId);
+      const name = txtFileName(document.getElementById(d.input).value, d.fallback);
+      if (files.some(f => f.name.toLowerCase() === name.toLowerCase())) {
+        alert(`Two files are named "${name}". Please give each file a different name.`);
+        return;
       }
-      output += row.join(",") + ",\n";
+      files.push({ name, text: d.build() });
     }
 
-    const blob = new Blob([output], { type: "text/plain;charset=utf-8" });
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = levelName;
-    
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    
-    setTimeout(() => URL.revokeObjectURL(link.href), 100);
+    if (files.length === 0) {
+      alert("Select at least one file to export.");
+      return;
+    }
 
+    const zipName = zipFileName(document.getElementById('export-zip-name').value);
+    downloadBlob(zipName, makeZip(files));
+
+    const modal = document.getElementById('export-modal');
+    if (modal) modal.style.display = 'none';
+
+    if (unmapped.length > 0) {
+      const shown = unmapped.slice(0, 30).join(', ');
+      alert(`geoBuffer skipped ${unmapped.length} tile ID(s) with no geoBuffer mapping in geobuffer.js:\n${shown}${unmapped.length > 30 ? ', ...' : ''}`);
+    }
   } catch (err) {
     console.error("Export failed:", err);
+    alert("Export failed. See the console for details.");
   }
 }
+
+document.addEventListener('DOMContentLoaded', () => {
+  const modal = document.getElementById('export-modal');
+  const confirmBtn = document.getElementById('confirm-export-btn');
+  const cancelBtn = document.getElementById('cancel-export-btn');
+  if (confirmBtn) confirmBtn.addEventListener('click', runExport);
+  if (cancelBtn && modal) cancelBtn.addEventListener('click', () => { modal.style.display = 'none'; });
+  if (modal) {
+    modal.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); runExport(); }
+    });
+  }
+});
 
 function importLevelText(fileText) {
   try {
     const lines = fileText.split(/\r?\n/);
     let isDataSection = false;
+    let layerType = '';
     let rawRows = [];
 
     for (let line of lines) {
       const trimmed = line.trim();
+
+      if (!isDataSection && trimmed.startsWith('type=')) {
+        layerType = trimmed.slice(5);
+        continue;
+      }
 
       if (trimmed === 'data=') {
         isDataSection = true;
@@ -714,7 +988,7 @@ function importLevelText(fileText) {
         if (!trimmed) continue;
 
         const rowValues = trimmed.replace(/,$/, '').split(',').map(v => parseInt(v.trim(), 10));
-        
+
         if (rowValues.length > 0 && !isNaN(rowValues[0])) {
           rawRows.push(rowValues);
         }
@@ -726,28 +1000,39 @@ function importLevelText(fileText) {
       return;
     }
 
+    // A layer whose type starts with "Theme" goes into the theme grid
+    const grid = /^theme/i.test(layerType) ? 'theme' : 'level';
+    if (grid === 'theme' && window.setThemeTabsEnabled) window.setThemeTabsEnabled(true);
+
     const importedHeight = rawRows.length;
     if (importedHeight !== GRID_ROWS) {
       resizeGrid(importedHeight);
     }
 
-    for (let r = 0; r < Math.min(importedHeight, GRID_ROWS); r++) {
-      const targetRow = importedHeight - 1 - r;
-      const rowData = rawRows[r];
+    suppressSave = true;
+    try {
+      for (let r = 0; r < Math.min(importedHeight, GRID_ROWS); r++) {
+        const targetRow = importedHeight - 1 - r;
+        const rowData = rawRows[r];
 
-      for (let c = 0; c < Math.min(rowData.length, GRID_COLS); c++) {
-        let tileVal = rowData[c];
-        let finalTileId = (tileVal === 0) ? -1 : tileVal;
+        for (let c = 0; c < Math.min(rowData.length, GRID_COLS); c++) {
+          let tileVal = rowData[c];
+          let finalTileId = (tileVal === 0 || isNaN(tileVal)) ? -1 : tileVal;
+          if (grid === 'theme' && finalTileId > THEME_TILE_COUNT) finalTileId = -1;
 
-        applyTileToCellRaw(targetRow, c, finalTileId);
+          applyTileToCellRaw(targetRow, c, finalTileId, grid);
+        }
       }
+    } finally {
+      suppressSave = false;
     }
+    saveLevelToStorage();
 
     undoStack.length = 0;
     redoStack.length = 0;
     currentStroke = null;
 
-    alert("Level loaded successfully!");
+    alert(grid === 'theme' ? "Theme loaded successfully!" : "Level loaded successfully!");
 
   } catch (err) {
     console.error("Failed to import level:", err);
@@ -756,39 +1041,32 @@ function importLevelText(fileText) {
 }
 
 function resizeGrid(newRowCount) {
-  const oldRowCount = GRID_ROWS;
   GRID_ROWS = newRowCount;
 
-  const newLevelData = Array.from({ length: GRID_ROWS }, () => Array(GRID_COLS).fill(-1));
-  for (let r = 0; r < Math.min(oldRowCount, GRID_ROWS); r++) {
-    for (let c = 0; c < GRID_COLS; c++) {
-      if (levelData[r] && levelData[r][c] !== undefined) {
-        newLevelData[r][c] = levelData[r][c];
+  const resizeData = (old) => {
+    const next = newGridData();
+    for (let r = 0; r < Math.min(old.length, GRID_ROWS); r++) {
+      for (let c = 0; c < GRID_COLS; c++) {
+        if (old[r] && old[r][c] !== undefined) {
+          next[r][c] = old[r][c];
+        }
       }
     }
-  }
-  levelData = newLevelData;
+    return next;
+  };
+
+  levelData = resizeData(levelData);
+  themeData = resizeData(themeData);
 
   initTrackGrid();
-
-  for (let r = 0; r < GRID_ROWS; r++) {
-    for (let c = 0; c < GRID_COLS; c++) {
-      if (levelData[r][c] > 0) {
-        applyTileToCellRaw(r, c, levelData[r][c]);
-      }
-    }
-  }
-
+  restoreGridTiles();
   scrollToBottom();
 }
 
 function clearGrid() {
-  levelData = Array.from({ length: GRID_ROWS }, () => Array(GRID_COLS).fill(-1));
-  for (let r = 0; r < GRID_ROWS; r++) {
-    for (let c = 0; c < GRID_COLS; c++) {
-      applyTileToCellRaw(r, c, -1);
-    }
-  }
+  levelData = newGridData();
+  themeData = newGridData();
+  initTrackGrid(); // rebuilds both grids blank
   undoStack.length = 0;
   redoStack.length = 0;
   currentStroke = null;
@@ -801,7 +1079,8 @@ function saveLevelToStorage() {
     const payload = {
       rows: GRID_ROWS,
       cols: GRID_COLS,
-      data: levelData
+      data: levelData,
+      theme: themeData
     };
     localStorage.setItem(STORAGE_KEY_LEVEL, JSON.stringify(payload));
   } catch (err) {
@@ -820,6 +1099,7 @@ function loadLevelFromStorage() {
 
     GRID_ROWS = parsed.rows || GRID_ROWS;
     levelData = parsed.data;
+    themeData = (Array.isArray(parsed.theme) && parsed.theme.length === GRID_ROWS) ? parsed.theme : newGridData();
     return true;
   } catch (err) {
     console.warn("Failed to restore level from localStorage:", err);
