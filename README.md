@@ -10,7 +10,7 @@ A browser-based level editor for **Rolling Sky**. Paint levels on the 5-wide tra
 
 - **Track grid editor:** 5 columns, 10 to 5,000 rows (default 1,200), numbered from row 1 at the bottom.
 - **Full tile palette:** all 2,917 level tiles from the tileset, plus a **search by ID** box.
-- **Theme tiles:** a second palette tab with the 296 theme tiles, and a second **theme grid** next to the level grid.
+- **Theme tiles:** a second palette tab with the 296 theme tiles, and a one-column **theme grid** beside the level grid for the level's theme changes.
 - **Editing tools:** paint, drag to paint, eraser, tile picker (eyedropper), clear grid.
 - **Undo / redo:** up to 50 strokes, across both grids.
 - **Import and export:**
@@ -18,8 +18,10 @@ A browser-based level editor for **Rolling Sky**. Paint levels on the 5-wide tra
   - Choose which files to include, rename each file, and rename the zip.
   - Import one or more `.txt` files at once.
 - **Autosave:** your work is saved in the browser and restored on refresh (can be turned off).
+- **Recovered levels:** the last 10 levels are kept in the browser, including the one you had open when you closed the tab. Open **Settings, then Recovered Levels** to restore one. The editor also saves a copy before Clear Grid, imports and restores.
+- **Favorite tiles:** right-click a palette tile (or press and hold on a touch screen) and choose **Add to favorites**. Favorites show in a bar above the palette, separately for level tiles and theme tiles.
 - **Appearance:** Auto (follows the system), Dark or Light theme, with custom empty-cell and grid-line colours.
-- **Mobile friendly:** touch painting, a compact toolbar, and an install-as-app prompt. The installed app asks for landscape.
+- **Mobile friendly:** a compact control dock, a grid that always fits the screen width, a **Pan** mode (one finger scrolls instead of paints), **Go to row**, a **Tiles** button that opens a full-height palette, and an install-as-app prompt. The installed app asks for landscape.
 
 ---
 
@@ -62,9 +64,9 @@ Select a tile in the palette on the left (bottom on mobile). The **Selected Tile
 
 1. Open **Settings** and tick **Enable Theme.txt**.
 2. Two tabs appear above the palette: **Level Tiles** and **Theme Tiles**.
-3. A second grid appears beside the level grid. Choose a theme tile and paint on it just like the level grid.
+3. A one-column theme grid appears right next to the level grid, with the same rows. Choose a theme tile and click the row where that theme starts. Right-click or the eraser clears it. Each tile you place is one theme change.
 
-The eraser, picker, undo/redo, autosave and export all work on both grids.
+The eraser, picker, undo/redo, autosave and export all cover the theme grid too.
 
 ### Exporting
 
@@ -74,22 +76,22 @@ The eraser, picker, undo/redo, autosave and export all work on both grids.
 | File | Contents |
 |---|---|
 | `Level1.txt` | The level grid |
-| `Theme1.txt` | The theme grid (ticked automatically when Theme.txt is enabled) |
+| `Theme1.txt` | The theme (ticked automatically when Theme.txt is enabled) |
 | `geoBuffer1.txt` | The geoBuffer list for the level (see below) |
 
 3. Rename any file, then click **Download .zip**.
 
 ### Importing
 
-**Settings**, then **Import Level.txt**. You can select several files at once. A file whose layer type starts with `Theme` is loaded into the theme grid; anything else goes into the level grid.
+**Settings**, then **Import Level.txt**. You can select several files at once. A Theme.txt file is loaded into the theme grid; a Tiled-style layer file is loaded into the level grid.
 
 ---
 
 ## File formats
 
-### Level.txt / Theme.txt
+### Level.txt
 
-Tiled-style text layers, 5 tiles wide. The top row of the file is the **last** row of the level, and `0` means an empty cell.
+A Tiled-style text layer, 5 tiles wide. The top row of the file is the **last** row of the level, and `0` means an empty cell.
 
 ```
 [header]
@@ -110,7 +112,25 @@ data=
 ...
 ```
 
-Theme tiles are written as their theme ID (1 to 296).
+### Theme.txt
+
+One line per theme change. The usual line has 14 comma-separated values, and some files add 3 more at the end (17 in total):
+
+```
+0,3,1,1,False,False,False,False,False,False,False,False,False,False
+153,6,1,0,False,False,False,True,False,False,False,False,False,False
+```
+
+| # | Value | What the editor does |
+|---|---|---|
+| 1 | `y` | The row of the theme change (0 is the first row) |
+| 2 | `themeID` | The theme tile you placed (1 to 296) |
+| 3 | `transitionTime` | Default `1`, kept from imports |
+| 4 | `tallID` | Default `0`, kept from imports |
+| 5 to 14 | `messyGrounds`, `pyramids`, `palmTrees`, `slashers`, `floodStuff`, `grainEffect`, `altPalmTrees`, `retroEffects`, `greenMonitor`, `monitorEffect` | Default `False`, kept from imports |
+| 15 to 17 (optional) | `customAJRTheme`, `customAJRThemeThemeID`, `customAJRThemeFireworksAmount` | Only written for lines that had them when imported |
+
+Lines are written in row order. Values other than `y` and `themeID` are not editable in the app yet. A new theme change gets the 14-value default line, and a theme change from an imported Theme.txt keeps its own values (including the 3 optional ones if it had them).
 
 ### geoBuffer.txt
 
@@ -134,7 +154,11 @@ const GEO_WINDOW_ROWS = 20;  // rows that count as "one screen"
 const GEO_Z_MARGIN = 1;      // headroom added to the peak
 ```
 
-Tiles without an entry are skipped, and the editor lists them after export.
+Turn on **Auto-generate geoBuffers for tiles without a mapping** in the export dialog to include every tile anyway. This is a guess: it uses the tile ID as the geoBuffer ID and the type you choose (default 4), so compare it with your game files. Mappings you enter always win over the guess.
+
+You don't have to edit the code to add mappings. In the export dialog, open **geoBuffer mapping** and paste one tile per line as `itemID,geoBufferID,type` (for example `21,17,4`). It is saved in your browser and overrides the built-in table. The dialog lists the tile IDs in your level that still have no mapping, and a button adds them to the list ready to fill in.
+
+Tiles without a mapping are left out of `geoBuffer1.txt`.
 
 ---
 
@@ -181,9 +205,9 @@ icons/                Toolbar icons (recoloured automatically per theme)
 
 ## Known limitations
 
-- **geoBuffer mapping is incomplete.** Only the riser is mapped so far. Unmapped tiles are left out of `geoBuffer1.txt`.
+- **geoBuffer mapping is incomplete.** Only the riser is built in so far; add the rest through the mapping box in the export dialog. Unmapped tiles are left out of `geoBuffer1.txt`.
 - **geoBuffer `z` tuning is a best guess.** The window size (`GEO_WINDOW_ROWS`) and margin need to be matched to the game's real behaviour.
-- **Theme1.txt format is assumed.** It copies the Level layout (`type=Theme 1`). Adjust `buildTiledText` in `editor.js` if the game expects something different.
+- **Theme.txt extra settings can't be edited yet.** Transition time, effects and the other values are kept from imported files or written as defaults.
 - **App Theme and Theme.txt are still marked "in development"** in the settings dialog.
 
 ---
